@@ -2,6 +2,10 @@ require("dotenv").config();
 const { Pool } = require("pg");
 const admin = require("firebase-admin");
 const { createApp } = require("./app");
+const { createFirebaseFileDeleter } = require("./storage");
+
+const storageBucket =
+  process.env.FIREBASE_STORAGE_BUCKET || `${process.env.FIREBASE_PROJECT_ID}.firebasestorage.app`;
 
 // PostgreSQL
 const pool = new Pool({
@@ -18,11 +22,22 @@ admin.initializeApp({
     privateKeyId: process.env.FIREBASE_PRIVATE_KEY_ID,
     clientX509CertUrl: process.env.FIREBASE_CLIENT_X509_CERT_URL,
   }),
+  storageBucket,
 });
 
 const app = createApp({
   pool,
   verifyIdToken: (token) => admin.auth().verifyIdToken(token),
+  deleteAuthUser: async (uid) => {
+    try {
+      await admin.auth().deleteUser(uid);
+    } catch (err) {
+      // Already deleted (e.g. a retried request) counts as success.
+      if (err.code !== "auth/user-not-found") throw err;
+    }
+  },
+  deleteUserFiles: createFirebaseFileDeleter(admin.storage().bucket()),
+  storageBucket,
 });
 
 app.listen(3000, () => {
