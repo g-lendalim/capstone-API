@@ -1,37 +1,40 @@
 const express = require("express");
 const cors = require("cors");
+const { rateLimit } = require("express-rate-limit");
 const { storagePathFromUrl } = require("./storage");
-
-// Columns a client may write on a log. Anything else in the body (id, user_id,
-// created_at, ...) is ignored so it can never reach the SQL text.
-const LOG_FIELDS = [
-  "mood",
-  "energy_level",
-  "sleep_hours",
-  "sleep_quality",
-  "night_awakenings",
-  "medication_taken",
-  "journal",
-  "anxiety_level",
-  "irritability_level",
-  "stress_level",
-  "cognitive_clarity",
-  "negative_thoughts",
-  "intrusive_thoughts",
-  "intrusive_thoughts_description",
-  "social_interaction_level",
-  "physical_activity_level",
-  "screen_time_minutes",
-  "substance_use",
-  "medication_details",
-  "gratitude_entry",
-  "psychotic_symptoms",
-  "image_url",
-];
+const {
+  LOG_FIELDS,
+  logSchema,
+  profileSchema,
+  alarmSchema,
+  contactSchema,
+  safetyPlanSchema,
+  wellnessPlanSchema,
+  wellnessItemQuery,
+  validateBody,
+  parseOr400,
+} = require("./validation");
 
 // Deleting an account needs a sign-in from the last few minutes, so a stolen
 // (still valid, up to 1 hour old) ID token cannot be used to wipe someone's data.
 const RECENT_LOGIN_SECONDS = 5 * 60;
+
+// Requests allowed per window. Counters live in each server instance's memory,
+// so on Vercel (many short-lived instances) these are a speed bump against
+// scripted abuse, not an exact quota.
+const DEFAULT_RATE_LIMITS = {
+  windowMs: 15 * 60 * 1000,
+  perIp: 600, // before auth: also caps attempts with invalid tokens
+  perUser: 300, // after auth, keyed by Firebase uid
+  sensitivePerUser: 5, // account export / deletion, per hour
+};
+
+// Postgres errors caused by the request rather than the server.
+const CLIENT_ERRORS = {
+  23505: [409, "Already exists"], // unique_violation (e.g. a second safety plan)
+  23514: [400, "Value out of range"], // check_violation
+  "22P02": [400, "Invalid value"], // invalid_text_representation
+};
 
 function createApp({
   pool,
@@ -39,11 +42,34 @@ function createApp({
   deleteAuthUser,
   deleteUserFiles,
   storageBucket,
+  allowedOrigins, // array of web origins; omit to allow any (development only)
+  rateLimits = {},
   now = () => Date.now(),
 }) {
+  const limits = { ...DEFAULT_RATE_LIMITS, ...rateLimits };
   const app = express();
-  app.use(cors());
-  app.use(express.json());
+
+  // Vercel sits in front of the app; trust its X-Forwarded-For so req.ip is
+  // the client's address rather than the proxy's.
+  app.set("trust proxy", 1);
+
+  // CORS only affects browsers. Native apps send no Origin header and are
+  // unaffected; access control is the auth check below.
+  app.use(cors(allowedOrigins ? { origin: allowedOrigins } : undefined));
+  app.use(express.json({ limit: "100kb" }));
+
+  const limiter = (limit, windowMs, keyGenerator) =>
+    rateLimit({
+      windowMs,
+      limit,
+      keyGenerator,
+      standardHeaders: "draft-8",
+      legacyHeaders: false,
+      message: { error: "Too many requests, please try again later" },
+    });
+  const byUser = (req) => req.uid;
+
+  app.use(limiter(limits.perIp, limits.windowMs));
 
   // Middleware: Firebase Auth
   const checkAuth = async (req, res, next) => {
@@ -72,6 +98,10 @@ function createApp({
 
   // Never send database error details to the client; they can reveal schema.
   const fail = (res, label, err) => {
+    const clientError = CLIENT_ERRORS[err.code];
+    if (clientError) {
+      return res.status(clientError[0]).json({ error: clientError[1] });
+    }
     console.error(`${label}:`, err.message);
     res.status(500).json({ error: `${label} failed` });
   };
@@ -82,9 +112,11 @@ function createApp({
 
   // Every route below requires a valid Firebase ID token.
   app.use(checkAuth);
+  app.use(limiter(limits.perUser, limits.windowMs, byUser));
+  const sensitiveLimiter = limiter(limits.sensitivePerUser, 60 * 60 * 1000, byUser);
 
   // === USERS ===
-  app.post("/api/users", async (req, res) => {
+  app.post("/api/users", validateBody(profileSchema), async (req, res) => {
     const id = req.uid;
     const { email } = req.user;
     const { name, gender, age, profile_pic_url, location } = req.body;
@@ -123,7 +155,7 @@ function createApp({
     }
   });
 
-  app.put("/api/users", async (req, res) => {
+  app.put("/api/users", validateBody(profileSchema), async (req, res) => {
     const { name, gender, age, profile_pic_url, location } = req.body;
     try {
       const result = await pool.query(
@@ -143,7 +175,7 @@ function createApp({
   });
 
   // Everything stored about the signed-in user, as a downloadable JSON file.
-  app.get("/api/users/me/export", async (req, res) => {
+  app.get("/api/users/me/export", sensitiveLimiter, async (req, res) => {
     const rowsFor = (sql) => pool.query(sql, [req.uid]).then((result) => result.rows);
     try {
       const [profile] = await rowsFor(
@@ -183,7 +215,7 @@ function createApp({
   // Permanently delete the signed-in user: uploaded images, every database row
   // (child tables cascade from users), then the Firebase Auth account. Each step
   // is idempotent, so the client can simply retry after a failure.
-  app.delete("/api/users/me", async (req, res) => {
+  app.delete("/api/users/me", sensitiveLimiter, async (req, res) => {
     const authTime = req.user.auth_time;
     if (!authTime || now() / 1000 - authTime > RECENT_LOGIN_SECONDS) {
       return res.status(401).json({
@@ -236,7 +268,7 @@ function createApp({
     }
   });
 
-  app.post("/logs", async (req, res) => {
+  app.post("/logs", validateBody(logSchema), async (req, res) => {
     const values = LOG_FIELDS.map((field) => req.body[field]);
     const placeholders = LOG_FIELDS.map((_, i) => `$${i + 2}`).join(", ");
     try {
@@ -251,7 +283,7 @@ function createApp({
     }
   });
 
-  app.put("/logs/:log_id", async (req, res) => {
+  app.put("/logs/:log_id", validateBody(logSchema), async (req, res) => {
     const keys = LOG_FIELDS.filter((field) => field in req.body);
     if (keys.length === 0) {
       return res.status(400).json({ error: "No updatable fields provided" });
@@ -384,7 +416,7 @@ function createApp({
     }
   });
 
-  app.post("/alarms", async (req, res) => {
+  app.post("/alarms", validateBody(alarmSchema), async (req, res) => {
     const { type, time, label, checklist, sound_url, date, reminder, isEnabled = true } =
       req.body;
     try {
@@ -399,7 +431,7 @@ function createApp({
     }
   });
 
-  app.put("/alarms/:id", async (req, res) => {
+  app.put("/alarms/:id", validateBody(alarmSchema), async (req, res) => {
     const { type, time, label, checklist, sound_url, date, reminder, isEnabled = true } =
       req.body;
     try {
@@ -445,7 +477,7 @@ function createApp({
     }
   });
 
-  app.post("/contacts", async (req, res) => {
+  app.post("/contacts", validateBody(contactSchema), async (req, res) => {
     const { name, phone } = req.body;
     try {
       const result = await pool.query(
@@ -458,7 +490,7 @@ function createApp({
     }
   });
 
-  app.put("/contacts/:id", async (req, res) => {
+  app.put("/contacts/:id", validateBody(contactSchema), async (req, res) => {
     const { name, phone } = req.body;
     try {
       const result = await pool.query(
@@ -499,7 +531,7 @@ function createApp({
     }
   });
 
-  app.post("/safety-plans", async (req, res) => {
+  app.post("/safety-plans", validateBody(safetyPlanSchema), async (req, res) => {
     const { warning_signs, coping_strategies, safe_places, reasons_for_living } = req.body;
     try {
       const result = await pool.query(
@@ -514,7 +546,7 @@ function createApp({
     }
   });
 
-  app.put("/safety-plans/:id", async (req, res) => {
+  app.put("/safety-plans/:id", validateBody(safetyPlanSchema), async (req, res) => {
     const { warning_signs, coping_strategies, safe_places, reasons_for_living } = req.body;
     try {
       const result = await pool.query(
@@ -561,7 +593,7 @@ function createApp({
     }
   });
 
-  app.post("/wellness-plan", async (req, res) => {
+  app.post("/wellness-plan", validateBody(wellnessPlanSchema), async (req, res) => {
     const { items } = req.body;
     try {
       const existing = await pool.query("SELECT id FROM wellness_plans WHERE user_id = $1", [req.uid]);
@@ -583,15 +615,30 @@ function createApp({
 
   // The web app sends ?user_id=...; it is ignored in favour of the token's uid.
   app.delete("/wellness-plan/item", async (req, res) => {
+    const query = parseOr400(wellnessItemQuery, req.query, res);
+    if (query === null) return;
     try {
       const result = await pool.query(
         "UPDATE wellness_plans SET items = array_remove(items, $1) WHERE user_id = $2 RETURNING *",
-        [req.query.label, req.uid],
+        [query.label, req.uid],
       );
       res.json(result.rows[0]);
     } catch (err) {
       fail(res, "Deleting wellness plan item", err);
     }
+  });
+
+  // Malformed or oversized JSON bodies: answer in JSON without a stack trace.
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, req, res, next) => {
+    if (err.type === "entity.parse.failed") {
+      return res.status(400).json({ error: "Malformed JSON" });
+    }
+    if (err.type === "entity.too.large") {
+      return res.status(413).json({ error: "Request too large" });
+    }
+    console.error("Unhandled error:", err.message);
+    res.status(500).json({ error: "Internal server error" });
   });
 
   return app;

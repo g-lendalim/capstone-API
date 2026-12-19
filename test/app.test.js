@@ -105,9 +105,16 @@ test("a user cannot update or delete another user's log", async () => {
   assert.equal(logs[0].mood, 5);
 });
 
+const validBodies = {
+  alarms: { type: "Morning", time: "07:30" },
+  contacts: { name: "Mum", phone: "012-345 6789" },
+  "safety-plans": { warning_signs: ["tired"] },
+};
+
 test("record writes are scoped to the token's uid", async () => {
   for (const path of ["/alarms/9", "/contacts/9", "/safety-plans/9"]) {
-    await call("PUT", path, { token: "token-bob", body: {} });
+    const res = await call("PUT", path, { token: "token-bob", body: validBodies[path.split("/")[1]] });
+    assert.equal(res.status, 200, path);
     assert.match(lastQuery().text, /AND user_id\s*=\s*\$\d+/i, path);
     assert.equal(lastQuery().params.at(-1), "bob", path);
     await call("DELETE", path, { token: "token-bob" });
@@ -119,11 +126,12 @@ test("creates use the token's uid, not the body's user_id", async () => {
   const bodies = {
     "/logs": { user_id: "alice", mood: 3 },
     "/alarms": { user_id: "alice", type: "Morning" },
-    "/contacts": { user_id: "alice", name: "A", phone: "1" },
+    "/contacts": { user_id: "alice", name: "A", phone: "0123456789" },
     "/safety-plans": { user_id: "alice" },
   };
   for (const [path, body] of Object.entries(bodies)) {
-    await call("POST", path, { token: "token-bob", body });
+    const res = await call("POST", path, { token: "token-bob", body });
+    assert.ok(res.status < 300, `${path} -> ${res.status}`);
     assert.equal(lastQuery().params[0], "bob", path);
   }
   await call("DELETE", "/wellness-plan/item?user_id=alice&label=walk", { token: "token-bob" });

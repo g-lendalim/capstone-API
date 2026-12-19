@@ -41,6 +41,7 @@ const app = createApp({
   pool,
   verifyIdToken,
   storageBucket: BUCKET,
+  rateLimits: { sensitivePerUser: 1000 },
   now: () => NOW,
   deleteUserFiles: async (uid, paths) => {
     if (failAt === "files") throw new Error("storage down");

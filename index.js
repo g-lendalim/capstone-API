@@ -38,6 +38,9 @@ const app = createApp({
   },
   deleteUserFiles: createFirebaseFileDeleter(admin.storage().bucket()),
   storageBucket,
+  // Comma-separated, e.g. "https://safe-space.vercel.app,http://localhost:5173".
+  // Unset allows any origin, which is only appropriate for local development.
+  allowedOrigins: process.env.ALLOWED_ORIGINS?.split(",").map((origin) => origin.trim()),
 });
 
 app.listen(3000, () => {
