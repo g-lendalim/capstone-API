@@ -5,7 +5,8 @@
   "main": "index.js",
   "scripts": {
     "test": "node --test",
-    "migrate": "node-pg-migrate -m migrations --check-order"
+    "migrate": "node-pg-migrate -m migrations --check-order",
+    "test:db": "TEST_DATABASE_URL=postgres://postgres:postgres@localhost:54329/safespace node --test"
   },
   "keywords": [],
   "author": "",

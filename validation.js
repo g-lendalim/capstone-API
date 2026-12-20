@@ -1,4 +1,5 @@
 const { z } = require("zod");
+const { sendError } = require("./errors");
 
 // The web app sends "" for empty inputs and numbers from <input type="number">
 // as strings, so number fields accept "" (stored as NULL) and numeric strings.
@@ -61,7 +62,7 @@ const profileSchema = z.object({
 
 const blankToNull = (schema) => z.preprocess((value) => (value === "" ? null : value), schema).optional();
 
-const alarmSchema = z.object({
+const alarmFields = z.object({
   type: z.enum(["Morning", "Bedtime", "Therapy", "Medication"]),
   time: blankToNull(z.string().regex(/^\d{2}:\d{2}(:\d{2})?$/, "Must be HH:MM").nullable()),
   label: text(100),
@@ -70,8 +71,12 @@ const alarmSchema = z.object({
   // A date (YYYY-MM-DD), or the ISO timestamp the API itself returns for dates.
   date: blankToNull(z.string().regex(/^\d{4}-\d{2}-\d{2}(T[\d:.]+Z)?$/, "Must be a date").nullable()),
   reminder: blankToNull(z.iso.datetime().nullable()),
-  isEnabled: z.boolean().optional().default(true),
+  isEnabled: z.boolean().optional(),
 });
+// Creating or replacing an alarm: enabled unless the client says otherwise.
+const alarmSchema = alarmFields.extend({ isEnabled: z.boolean().optional().default(true) });
+// PATCH: any subset of fields, e.g. { "isEnabled": false } to switch one off.
+const alarmPatchSchema = alarmFields.partial();
 
 const contactSchema = z.object({
   name: z.string().trim().min(1).max(100),
@@ -89,8 +94,15 @@ const wellnessPlanSchema = z.object({
   items: z.array(z.string().max(200)).max(50),
 });
 
+const contactPatchSchema = contactSchema.partial();
+
 const wellnessItemQuery = z.object({
   label: z.string().min(1).max(200),
+});
+
+const pageQuery = z.object({
+  limit: z.preprocess(toNumber, z.number().int().min(1).max(100)).optional().default(20),
+  cursor: z.string().max(200).optional(),
 });
 
 // Replaces req.body (or returns req.query's parsed copy) with the validated,
@@ -98,8 +110,7 @@ const wellnessItemQuery = z.object({
 const parseOr400 = (schema, input, res) => {
   const result = schema.safeParse(input ?? {});
   if (result.success) return result.data;
-  res.status(400).json({
-    error: "Invalid request",
+  sendError(res, 400, "validation_failed", "Invalid request", {
     fields: result.error.issues.map((issue) => ({
       field: issue.path.join("."),
       message: issue.message,
@@ -120,10 +131,13 @@ module.exports = {
   logSchema,
   profileSchema,
   alarmSchema,
+  alarmPatchSchema,
   contactSchema,
+  contactPatchSchema,
   safetyPlanSchema,
   wellnessPlanSchema,
   wellnessItemQuery,
+  pageQuery,
   validateBody,
   parseOr400,
 };

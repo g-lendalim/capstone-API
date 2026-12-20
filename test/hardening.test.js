@@ -105,13 +105,13 @@ test("input validation", async (t) => {
   await t.test("maps constraint errors to client errors", async () => {
     const res = await call("POST", "/contacts", { body: { name: "FAIL:23505", phone: "0123456789" } });
     assert.equal(res.status, 409);
-    assert.deepEqual(await res.json(), { error: "Already exists" });
+    assert.deepEqual(await res.json(), { error: "Already exists", code: "already_exists" });
   });
 
   await t.test("malformed and oversized JSON get JSON errors", async () => {
     const bad = await call("POST", "/logs", { raw: "{not json" });
     assert.equal(bad.status, 400);
-    assert.deepEqual(await bad.json(), { error: "Malformed JSON" });
+    assert.deepEqual(await bad.json(), { error: "Malformed JSON", code: "malformed_json" });
     const big = await call("POST", "/logs", { raw: JSON.stringify({ journal: "x".repeat(200_000) }) });
     assert.equal(big.status, 413);
   });
@@ -127,7 +127,7 @@ test("rate limiting", async (t) => {
   const limited = await call("GET", "/alarms/user/alice");
   assert.equal(limited.status, 429);
   assert.ok(limited.headers.get("ratelimit"), "standard RateLimit header");
-  assert.deepEqual(await limited.json(), { error: "Too many requests, please try again later" });
+  assert.deepEqual(await limited.json(), { error: "Too many requests, please try again later", code: "rate_limited" });
 
   // Per-user: another user is not affected by alice's usage.
   assert.equal((await call("GET", "/alarms/user/bob", { token: "token-bob" })).status, 200);
