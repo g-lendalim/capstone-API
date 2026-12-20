@@ -1,5 +1,6 @@
 const { z } = require("zod");
 const { sendError } = require("./errors");
+const { isValidTimezone } = require("./dates");
 
 // The web app sends "" for empty inputs and numbers from <input type="number">
 // as strings, so number fields accept "" (stored as NULL) and numeric strings.
@@ -59,6 +60,21 @@ const profileSchema = z.object({
   profile_pic_url: httpsUrl(),
   location: text(100),
 });
+
+const timezone = () =>
+  z.string().max(64).refine(isValidTimezone, "Must be an IANA timezone, e.g. Asia/Kuala_Lumpur").optional();
+
+// /v1 profile. Age comes from birth month + year (asked once at sign-up and not
+// editable afterwards, so the age gate cannot be undone by a later edit).
+const v1ProfileFields = profileSchema.omit({ age: true }).extend({ timezone: timezone() });
+const v1ProfileCreateSchema = v1ProfileFields.extend({
+  birth_year: z.preprocess(toNumber, z.number().int().min(1900).max(2100)),
+  birth_month: z.preprocess(toNumber, z.number().int().min(1).max(12)),
+});
+const v1ProfilePatchSchema = v1ProfileFields;
+
+const dayString = () => z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD");
+const checkinsQuery = z.object({ from: dayString().optional(), to: dayString().optional() });
 
 const blankToNull = (schema) => z.preprocess((value) => (value === "" ? null : value), schema).optional();
 
@@ -138,6 +154,9 @@ module.exports = {
   wellnessPlanSchema,
   wellnessItemQuery,
   pageQuery,
+  v1ProfileCreateSchema,
+  v1ProfilePatchSchema,
+  checkinsQuery,
   validateBody,
   parseOr400,
 };

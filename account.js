@@ -12,7 +12,7 @@ function createAccountHandlers({ pool, deleteAuthUser, deleteUserFiles, storageB
     const rowsFor = (sql) => pool.query(sql, [req.uid]).then((result) => result.rows);
     try {
       const [profile] = await rowsFor(
-        "SELECT id, email, name, gender, age, profile_pic_url, location, created_at FROM users WHERE id = $1",
+        "SELECT id, email, name, gender, age, profile_pic_url, location, birth_year, birth_month, account_status, timezone, created_at FROM users WHERE id = $1",
       );
       if (!profile) {
         return sendError(res, 404, "not_found", "User not found");

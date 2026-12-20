@@ -24,6 +24,7 @@ function createApp({
   deleteUserFiles,
   storageBucket,
   allowedOrigins, // array of web origins; omit to allow any (development only)
+  teenSignupEnabled = false, // 13-17 sign-up stays off until clinical and legal review
   rateLimits = {},
   now = () => Date.now(),
 }) {
@@ -82,8 +83,34 @@ function createApp({
     limiter: limiter(limits.sensitivePerUser, 60 * 60 * 1000, byUser),
   };
 
-  app.use("/v1", createV1Router({ pool, account }));
-  app.use(createLegacyRouter({ pool, account }));
+  // Under-18 accounts waiting for a guardian's agreement may only see and manage
+  // their own profile (including export and deletion); nothing else is stored
+  // until the guardian agrees. Applies to legacy routes too.
+  const CONSENT_FREE_PATHS = [/^\/v1\/me$/, /^\/v1\/me\/export$/, /^\/api\/users(\/me(\/export)?)?\/?$/];
+  app.use(async (req, res, next) => {
+    if (CONSENT_FREE_PATHS.some((path) => path.test(req.path))) return next();
+    try {
+      const { rows } = await pool.query("SELECT account_status FROM users WHERE id = $1", [req.uid]);
+      if (rows[0]?.account_status === "pending_guardian_consent") {
+        return sendError(
+          res,
+          403,
+          "guardian_consent_required",
+          "A parent or guardian needs to agree before this can be saved",
+        );
+      }
+      next();
+    } catch (err) {
+      console.error("Checking account status:", err.message);
+      sendError(res, 500, "internal_error", "Internal server error");
+    }
+  });
+
+  app.use(
+    "/v1",
+    createV1Router({ pool, account, deleteAuthUser, teenSignupEnabled, now }),
+  );
+  app.use(createLegacyRouter({ pool, account, now }));
 
   app.use((req, res) => sendError(res, 404, "not_found", "Not found"));
 

@@ -1,7 +1,9 @@
 const express = require("express");
 const {
   logSchema,
-  profileSchema,
+  v1ProfileCreateSchema,
+  v1ProfilePatchSchema,
+  checkinsQuery,
   alarmSchema,
   alarmPatchSchema,
   contactSchema,
@@ -13,8 +15,13 @@ const {
   parseOr400,
 } = require("../validation");
 const { sendError, dbFail: fail } = require("../errors");
+const { DEFAULT_TIMEZONE, localDay, daysBetween, monthBounds, ageInYears } = require("../dates");
 
-const PROFILE_COLUMNS = "id, email, name, gender, age, profile_pic_url, location, created_at";
+const MINIMUM_AGE = 13;
+const ADULT_AGE = 18; // under this, a guardian must agree before data is stored
+
+const PROFILE_COLUMNS =
+  "id, email, name, gender, age, profile_pic_url, location, birth_year, birth_month, account_status, timezone, created_at";
 
 // Pagination cursors are opaque to clients: base64url of [created_at, id] of
 // the last item on the previous page. created_at is carried as Postgres text so
@@ -33,7 +40,7 @@ const decodeCursor = (cursor) => {
 
 // API for the mobile app (and future web app). Every route acts on the signed-in
 // user ("me"); there are no user ids in URLs or bodies.
-function createV1Router({ pool, account }) {
+function createV1Router({ pool, account, deleteAuthUser, teenSignupEnabled = false, now = () => Date.now() }) {
   const router = express.Router();
 
   // Record ids are integers; anything else cannot be one of the user's records.
@@ -159,18 +166,39 @@ function createV1Router({ pool, account }) {
     }
   });
 
-  // Creates the profile on first sign-in. Calling it again is harmless: it
-  // returns the existing profile (200) without overwriting it.
-  router.post("/me", validateBody(profileSchema), async (req, res) => {
-    const columns = Object.keys(req.body);
+  // Creates the profile on first sign-in, applying the age gate:
+  //   under 13  -> no account; the Firebase login is deleted too
+  //   13-17     -> pending_guardian_consent (or refused while teen sign-up is off)
+  //   18+       -> active
+  // Calling it again for an existing profile returns that profile (200)
+  // unchanged, and never re-runs the age gate.
+  router.post("/me", validateBody(v1ProfileCreateSchema), async (req, res) => {
     try {
+      const existing = await pool.query(`SELECT ${PROFILE_COLUMNS} FROM users WHERE id = $1`, [req.uid]);
+      if (existing.rows.length > 0) return res.json(existing.rows[0]);
+
+      const age = ageInYears(req.body.birth_year, req.body.birth_month, new Date(now()));
+      if (age < MINIMUM_AGE || (age < ADULT_AGE && !teenSignupEnabled)) {
+        // Keep nothing about someone we cannot serve, including their login.
+        await deleteAuthUser(req.uid);
+        return age < MINIMUM_AGE
+          ? sendError(res, 403, "under_minimum_age", "Safe Space is for people aged 13 and over")
+          : sendError(res, 403, "teen_signup_unavailable", "Sign-up for under-18s is not open yet");
+      }
+
+      const profile = {
+        ...req.body,
+        account_status: age < ADULT_AGE ? "pending_guardian_consent" : "active",
+      };
+      const columns = Object.keys(profile);
       const inserted = await pool.query(
         `INSERT INTO users (id, email${columns.map((c) => `, "${c}"`).join("")})
          VALUES ($1, $2${columns.map((_, i) => `, $${i + 3}`).join("")})
          ON CONFLICT (id) DO NOTHING RETURNING ${PROFILE_COLUMNS}`,
-        [req.uid, req.user.email ?? "", ...columns.map((c) => req.body[c])],
+        [req.uid, req.user.email ?? "", ...columns.map((c) => profile[c])],
       );
       if (inserted.rows.length > 0) return res.status(201).json(inserted.rows[0]);
+      // Lost a race with a concurrent request that created it first.
       const { rows } = await pool.query(`SELECT ${PROFILE_COLUMNS} FROM users WHERE id = $1`, [req.uid]);
       res.json(rows[0]);
     } catch (err) {
@@ -178,7 +206,7 @@ function createV1Router({ pool, account }) {
     }
   });
 
-  router.patch("/me", validateBody(profileSchema), requireFields, async (req, res) => {
+  router.patch("/me", validateBody(v1ProfilePatchSchema), requireFields, async (req, res) => {
     const columns = Object.keys(req.body);
     try {
       const { rows } = await pool.query(
@@ -195,6 +223,39 @@ function createV1Router({ pool, account }) {
 
   router.get("/me/export", account.limiter, account.exportData);
   router.delete("/me", account.limiter, account.deleteAccount);
+
+  // Calendar days (in the user's timezone) with at least one check-in, for a
+  // gentle "days you checked in" view rather than a streak. Defaults to the
+  // current month; at most 62 days per request.
+  router.get("/me/checkins", async (req, res) => {
+    const query = parseOr400(checkinsQuery, req.query, res);
+    if (query === null) return;
+    try {
+      const { rows: users } = await pool.query("SELECT timezone FROM users WHERE id = $1", [req.uid]);
+      const timezone = users[0]?.timezone ?? DEFAULT_TIMEZONE;
+      const today = localDay(new Date(now()), timezone);
+      const [monthStart, monthEnd] = monthBounds(today);
+      const from = query.from ?? monthStart;
+      const to = query.to ?? monthEnd;
+      const span = daysBetween(from, to);
+      if (span < 0 || span > 61) {
+        return sendError(res, 400, "validation_failed", "from must be on or before to, at most 62 days apart");
+      }
+
+      const { rows } = await pool.query(
+        `SELECT DISTINCT (created_at AT TIME ZONE $2)::date::text AS day FROM logs
+         WHERE user_id = $1
+           AND created_at >= ($3::date)::timestamp AT TIME ZONE $2
+           AND created_at < ($4::date + 1)::timestamp AT TIME ZONE $2
+         ORDER BY day`,
+        [req.uid, timezone, from, to],
+      );
+      const days = rows.map((row) => row.day);
+      res.json({ timezone, from, to, days, count: days.length });
+    } catch (err) {
+      fail(res, "Fetching check-ins", err);
+    }
+  });
 
   // === LOGS (paginated, newest first) ===
   router.get("/me/logs", async (req, res) => {

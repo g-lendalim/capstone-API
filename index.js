@@ -41,6 +41,8 @@ const app = createApp({
   // Comma-separated, e.g. "https://safe-space.vercel.app,http://localhost:5173".
   // Unset allows any origin, which is only appropriate for local development.
   allowedOrigins: process.env.ALLOWED_ORIGINS?.split(",").map((origin) => origin.trim()),
+  // Off unless explicitly "true"; turn on only after clinician and lawyer review.
+  teenSignupEnabled: process.env.TEEN_SIGNUP_ENABLED === "true",
 });
 
 app.listen(3000, () => {

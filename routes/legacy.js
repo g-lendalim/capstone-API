@@ -12,11 +12,14 @@ const {
   parseOr400,
 } = require("../validation");
 const { sendError, dbFail: fail } = require("../errors");
+const { DEFAULT_TIMEZONE, localDay, addDays, weekday, currentStreak } = require("../dates");
+
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 // Routes used by the original web app. They keep their request and response
 // shapes so the web app keeps working; new clients should use /v1 instead.
 // Remove once the web app has moved to /v1.
-function createLegacyRouter({ pool, account }) {
+function createLegacyRouter({ pool, account, now = () => Date.now() }) {
   const router = express.Router();
 
   // Routes that carry :user_id in the URL may only be used for the signed-in
@@ -156,85 +159,27 @@ function createLegacyRouter({ pool, account }) {
     }
   });
 
+  // Week view (Sunday-Saturday) and streak for the web app, counted on the
+  // user's local calendar days (users.timezone, default Asia/Kuala_Lumpur).
   router.get("/timeline/:user_id", requireSelf, async (req, res) => {
     try {
-      const logsResult = await pool.query(
-        "SELECT * FROM logs WHERE user_id = $1 ORDER BY created_at DESC",
-        [req.uid],
+      const { rows } = await pool.query(
+        `SELECT tz.timezone, (l.created_at AT TIME ZONE tz.timezone)::date::text AS day
+         FROM (SELECT COALESCE((SELECT timezone FROM users WHERE id = $1), $2) AS timezone) tz
+         LEFT JOIN logs l ON l.user_id = $1`,
+        [req.uid, DEFAULT_TIMEZONE],
       );
+      const timezone = rows[0].timezone;
+      const checkInDays = new Set(rows.map((row) => row.day).filter(Boolean));
 
-      const response = {
-        weeklyData: [],
-        currentStreak: 0,
-      };
-
-      const today = new Date();
-      const currentDay = today.getDay();
-      const sunday = new Date(today);
-      sunday.setDate(today.getDate() - currentDay);
-
-      for (let i = 0; i < 7; i++) {
-        const date = new Date(sunday);
-        date.setDate(sunday.getDate() + i);
-
-        response.weeklyData.push({
-          dayIndex: i,
-          date: date.toISOString().split("T")[0],
-          dayName: date.toLocaleString("en-US", { weekday: "short" }),
-          hasLog: false,
-        });
-      }
-
-      if (logsResult.rowCount === 0) {
-        return res.json(response);
-      }
-
-      const logs = logsResult.rows;
-
-      logs.forEach((log) => {
-        const logDateStr = new Date(log.created_at).toISOString().split("T")[0];
-        response.weeklyData.forEach((day) => {
-          if (day.date === logDateStr) {
-            day.hasLog = true;
-          }
-        });
+      const today = localDay(new Date(now()), timezone);
+      const sunday = addDays(today, -weekday(today));
+      const weeklyData = Array.from({ length: 7 }, (_, i) => {
+        const date = addDays(sunday, i);
+        return { dayIndex: i, date, dayName: DAY_NAMES[i], hasLog: checkInDays.has(date) };
       });
 
-      let currentStreak = 0;
-
-      const todayStr = today.toLocaleDateString();
-      let yesterday = new Date(today);
-      yesterday.setDate(yesterday.getDate() - 1);
-      const yesterdayStr = yesterday.toLocaleDateString();
-
-      const logDatesMap = {};
-      logs.forEach((log) => {
-        logDatesMap[new Date(log.created_at).toLocaleDateString()] = true;
-      });
-
-      const streakActive = logDatesMap[todayStr] || logDatesMap[yesterdayStr];
-
-      if (streakActive) {
-        currentStreak = 0;
-        let checkDate = new Date();
-
-        if (logDatesMap[todayStr]) {
-          currentStreak = 1;
-        } else {
-          checkDate = yesterday;
-        }
-
-        while (logDatesMap[checkDate.toLocaleDateString()]) {
-          if (checkDate !== today || !logDatesMap[todayStr]) {
-            currentStreak++;
-          }
-          checkDate.setDate(checkDate.getDate() - 1);
-        }
-      }
-
-      response.currentStreak = currentStreak;
-
-      res.json(response);
+      res.json({ weeklyData, currentStreak: currentStreak(checkInDays, today) });
     } catch (err) {
       fail(res, "Calculating streaks", err);
     }
