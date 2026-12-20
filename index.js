@@ -1,6 +1,8 @@
 require("dotenv").config();
 const { Pool } = require("pg");
-const admin = require("firebase-admin");
+const { initializeApp, cert } = require("firebase-admin/app");
+const { getAuth } = require("firebase-admin/auth");
+const { getStorage } = require("firebase-admin/storage");
 const { createApp } = require("./app");
 const { createFirebaseFileDeleter } = require("./storage");
 
@@ -13,8 +15,8 @@ const pool = new Pool({
   ssl: { rejectUnauthorized: false },
 });
 
-admin.initializeApp({
-  credential: admin.credential.cert({
+initializeApp({
+  credential: cert({
     projectId: process.env.FIREBASE_PROJECT_ID,
     clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
     privateKey: process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
@@ -27,16 +29,16 @@ admin.initializeApp({
 
 const app = createApp({
   pool,
-  verifyIdToken: (token) => admin.auth().verifyIdToken(token),
+  verifyIdToken: (token) => getAuth().verifyIdToken(token),
   deleteAuthUser: async (uid) => {
     try {
-      await admin.auth().deleteUser(uid);
+      await getAuth().deleteUser(uid);
     } catch (err) {
       // Already deleted (e.g. a retried request) counts as success.
       if (err.code !== "auth/user-not-found") throw err;
     }
   },
-  deleteUserFiles: createFirebaseFileDeleter(admin.storage().bucket()),
+  deleteUserFiles: createFirebaseFileDeleter(getStorage().bucket()),
   storageBucket,
   // Comma-separated, e.g. "https://safe-space.vercel.app,http://localhost:5173".
   // Unset allows any origin, which is only appropriate for local development.
