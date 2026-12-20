@@ -19,7 +19,7 @@ const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 // Routes used by the original web app. They keep their request and response
 // shapes so the web app keeps working; new clients should use /v1 instead.
 // Remove once the web app has moved to /v1.
-function createLegacyRouter({ pool, account, now = () => Date.now() }) {
+function createLegacyRouter({ pool, account, discardImage, now = () => Date.now() }) {
   const router = express.Router();
 
   // Routes that carry :user_id in the URL may only be used for the signed-in
@@ -147,12 +147,13 @@ function createLegacyRouter({ pool, account, now = () => Date.now() }) {
   router.delete("/logs/:log_id", async (req, res) => {
     try {
       const result = await pool.query(
-        "DELETE FROM logs WHERE id = $1 AND user_id = $2",
+        "DELETE FROM logs WHERE id = $1 AND user_id = $2 RETURNING image_key",
         [req.params.log_id, req.uid],
       );
       if (result.rowCount === 0) {
         return sendError(res, 404, "not_found", "Log not found");
       }
+      await discardImage(result.rows[0].image_key);
       res.json({ success: true });
     } catch (err) {
       fail(res, "Deleting log", err);

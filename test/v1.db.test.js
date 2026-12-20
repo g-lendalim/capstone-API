@@ -254,3 +254,16 @@ test("check-ins and the web timeline use the user's local day", { skip }, async 
   const utc = await call("GET", "/v1/me/checkins?from=2026-12-17&to=2026-12-20", { as: CAROL });
   assert.deepEqual(utc.body.days, ["2026-12-17", "2026-12-18", "2026-12-19"]);
 });
+
+test("image keys are stored and replaced on logs and the profile", { skip }, async () => {
+  const key = (n) => `users/${ALICE}/logs/0000000${n}-0000-4000-8000-000000000000.jpg`;
+  const { body: log } = await call("POST", "/v1/me/logs", { body: { mood: 4, image_key: key(1) } });
+  assert.equal(log.image_key, key(1));
+  const replaced = await call("PATCH", `/v1/me/logs/${log.id}`, { body: { image_key: key(2) } });
+  assert.equal(replaced.body.image_key, key(2));
+  assert.equal((await call("DELETE", `/v1/me/logs/${log.id}`)).status, 204);
+
+  const pic = `users/${ALICE}/profile/00000001-0000-4000-8000-000000000000.png`;
+  assert.equal((await call("PATCH", "/v1/me", { body: { profile_pic_key: pic } })).body.profile_pic_key, pic);
+  assert.equal((await call("PATCH", "/v1/me", { body: { profile_pic_key: null } })).body.profile_pic_key, null);
+});

@@ -11,17 +11,19 @@ const {
   safetyPlanSchema,
   wellnessPlanSchema,
   pageQuery,
+  uploadSchema,
   validateBody,
   parseOr400,
 } = require("../validation");
 const { sendError, dbFail: fail } = require("../errors");
+const { newImageKey, UPLOAD_URL_SECONDS } = require("../r2");
 const { DEFAULT_TIMEZONE, localDay, daysBetween, monthBounds, ageInYears } = require("../dates");
 
 const MINIMUM_AGE = 13;
 const ADULT_AGE = 18; // under this, a guardian must agree before data is stored
 
 const PROFILE_COLUMNS =
-  "id, email, name, gender, age, profile_pic_url, location, birth_year, birth_month, account_status, timezone, created_at";
+  "id, email, name, gender, age, profile_pic_url, profile_pic_key, location, birth_year, birth_month, account_status, timezone, created_at";
 
 // Pagination cursors are opaque to clients: base64url of [created_at, id] of
 // the last item on the previous page. created_at is carried as Postgres text so
@@ -40,7 +42,15 @@ const decodeCursor = (cursor) => {
 
 // API for the mobile app (and future web app). Every route acts on the signed-in
 // user ("me"); there are no user ids in URLs or bodies.
-function createV1Router({ pool, account, deleteAuthUser, teenSignupEnabled = false, now = () => Date.now() }) {
+function createV1Router({
+  pool,
+  account,
+  deleteAuthUser,
+  images,
+  discardImage,
+  teenSignupEnabled = false,
+  now = () => Date.now(),
+}) {
   const router = express.Router();
 
   // Record ids are integers; anything else cannot be one of the user's records.
@@ -75,7 +85,9 @@ function createV1Router({ pool, account, deleteAuthUser, teenSignupEnabled = fal
   };
 
   // Standard list / create / patch / delete routes for a table of user records.
-  const collection = (path, table, { createSchema, patchSchema, label, orderBy = "id", list = true }) => {
+  // imageColumn: an R2 key column whose object is deleted with the row, or
+  // when the row is pointed at a different image.
+  const collection = (path, table, { createSchema, patchSchema, label, orderBy = "id", list = true, imageColumn }) => {
     if (list) router.get(path, async (req, res) => {
       try {
         const { rows } = await pool.query(
@@ -97,8 +109,17 @@ function createV1Router({ pool, account, deleteAuthUser, teenSignupEnabled = fal
     });
     router.patch(`${path}/:id`, validateBody(patchSchema), requireFields, async (req, res) => {
       try {
+        const replacingImage = imageColumn && imageColumn in req.body;
+        const before = replacingImage
+          ? await pool.query(`SELECT "${imageColumn}" AS key FROM ${table} WHERE id = $1 AND user_id = $2`, [
+              req.params.id,
+              req.uid,
+            ])
+          : null;
         const { rows } = await updateRow(table, req.body, req.params.id, req.uid);
         if (rows.length === 0) return sendError(res, 404, "not_found", `${label} not found`);
+        const oldKey = before?.rows[0]?.key;
+        if (oldKey && oldKey !== rows[0][imageColumn]) await discardImage(oldKey);
         res.json(rows[0]);
       } catch (err) {
         fail(res, `Updating ${label}`, err);
@@ -106,11 +127,12 @@ function createV1Router({ pool, account, deleteAuthUser, teenSignupEnabled = fal
     });
     router.delete(`${path}/:id`, async (req, res) => {
       try {
-        const { rowCount } = await pool.query(
-          `DELETE FROM ${table} WHERE id = $1 AND user_id = $2`,
+        const { rows } = await pool.query(
+          `DELETE FROM ${table} WHERE id = $1 AND user_id = $2 RETURNING ${imageColumn ? `"${imageColumn}" AS key` : "id"}`,
           [req.params.id, req.uid],
         );
-        if (rowCount === 0) return sendError(res, 404, "not_found", `${label} not found`);
+        if (rows.length === 0) return sendError(res, 404, "not_found", `${label} not found`);
+        if (imageColumn) await discardImage(rows[0].key);
         res.status(204).end();
       } catch (err) {
         fail(res, `Deleting ${label}`, err);
@@ -209,15 +231,41 @@ function createV1Router({ pool, account, deleteAuthUser, teenSignupEnabled = fal
   router.patch("/me", validateBody(v1ProfilePatchSchema), requireFields, async (req, res) => {
     const columns = Object.keys(req.body);
     try {
+      const before =
+        "profile_pic_key" in req.body
+          ? await pool.query("SELECT profile_pic_key AS key FROM users WHERE id = $1", [req.uid])
+          : null;
       const { rows } = await pool.query(
         `UPDATE users SET ${columns.map((c, i) => `"${c}" = $${i + 1}`).join(", ")}
          WHERE id = $${columns.length + 1} RETURNING ${PROFILE_COLUMNS}`,
         [...columns.map((c) => req.body[c]), req.uid],
       );
       if (rows.length === 0) return sendError(res, 404, "not_found", "Profile not created yet");
+      const oldKey = before?.rows[0]?.key;
+      if (oldKey && oldKey !== rows[0].profile_pic_key) await discardImage(oldKey);
       res.json(rows[0]);
     } catch (err) {
       fail(res, "Updating profile", err);
+    }
+  });
+
+  // Step 1 of adding a photo: ask for a signed upload URL, PUT the file to it
+  // (exact Content-Type and size, within 5 minutes), then save the returned
+  // key on the log (image_key) or profile (profile_pic_key).
+  router.post("/me/uploads", validateBody(uploadSchema), async (req, res) => {
+    if (!images) return sendError(res, 503, "uploads_unavailable", "Image uploads are not configured");
+    const { purpose, content_type: contentType, size } = req.body;
+    try {
+      const key = newImageKey(req.uid, purpose === "profile" ? "profile" : "logs", contentType);
+      res.status(201).json({
+        key,
+        upload_url: await images.uploadUrl(key, contentType, size),
+        method: "PUT",
+        headers: { "Content-Type": contentType },
+        expires_in: UPLOAD_URL_SECONDS,
+      });
+    } catch (err) {
+      fail(res, "Creating upload", err);
     }
   });
 
@@ -306,6 +354,7 @@ function createV1Router({ pool, account, deleteAuthUser, teenSignupEnabled = fal
     createSchema: logSchema,
     patchSchema: logSchema,
     label: "Log",
+    imageColumn: "image_key",
     list: false, // paginated list route above
   });
   collection("/me/alarms", "alarms", {

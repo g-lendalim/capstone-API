@@ -5,6 +5,7 @@ const { getAuth } = require("firebase-admin/auth");
 const { getStorage } = require("firebase-admin/storage");
 const { createApp } = require("./app");
 const { createFirebaseFileDeleter } = require("./storage");
+const { createR2Storage } = require("./r2");
 
 const storageBucket =
   process.env.FIREBASE_STORAGE_BUCKET || `${process.env.FIREBASE_PROJECT_ID}.firebasestorage.app`;
@@ -27,6 +28,17 @@ initializeApp({
   storageBucket,
 });
 
+// Cloudflare R2 for images. Without these variables uploads are disabled.
+const images = process.env.R2_ACCOUNT_ID
+  ? createR2Storage({
+      accountId: process.env.R2_ACCOUNT_ID,
+      accessKeyId: process.env.R2_ACCESS_KEY_ID,
+      secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
+      bucket: process.env.R2_BUCKET,
+    })
+  : undefined;
+const deleteFirebaseFiles = createFirebaseFileDeleter(getStorage().bucket());
+
 const app = createApp({
   pool,
   verifyIdToken: (token) => getAuth().verifyIdToken(token),
@@ -38,7 +50,12 @@ const app = createApp({
       if (err.code !== "auth/user-not-found") throw err;
     }
   },
-  deleteUserFiles: createFirebaseFileDeleter(getStorage().bucket()),
+  // Old Firebase Storage files (until migrated) and the user's R2 folder.
+  deleteUserFiles: async (uid, firebasePaths) => {
+    await deleteFirebaseFiles(uid, firebasePaths);
+    if (images) await images.deletePrefix(`users/${uid}/`);
+  },
+  images,
   storageBucket,
   // Comma-separated, e.g. "https://safe-space.vercel.app,http://localhost:5173".
   // Unset allows any origin, which is only appropriate for local development.

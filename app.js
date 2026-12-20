@@ -5,6 +5,7 @@ const { createAccountHandlers } = require("./account");
 const { sendError } = require("./errors");
 const { createLegacyRouter } = require("./routes/legacy");
 const { createV1Router } = require("./routes/v1");
+const { createImageMiddleware } = require("./images");
 const { LOG_FIELDS } = require("./validation");
 
 // Requests allowed per window. Counters live in each server instance's memory,
@@ -25,6 +26,7 @@ function createApp({
   storageBucket,
   allowedOrigins, // array of web origins; omit to allow any (development only)
   teenSignupEnabled = false, // 13-17 sign-up stays off until clinical and legal review
+  images, // R2 storage (r2.js); omit to disable image uploads and signed URLs
   rateLimits = {},
   now = () => Date.now(),
 }) {
@@ -106,11 +108,23 @@ function createApp({
     }
   });
 
+  const imageMiddleware = createImageMiddleware(images);
+  app.use(imageMiddleware.checkImageKeys);
+  app.use(imageMiddleware.signImageUrls);
+
   app.use(
     "/v1",
-    createV1Router({ pool, account, deleteAuthUser, teenSignupEnabled, now }),
+    createV1Router({
+      pool,
+      account,
+      deleteAuthUser,
+      teenSignupEnabled,
+      now,
+      images,
+      discardImage: imageMiddleware.discardImage,
+    }),
   );
-  app.use(createLegacyRouter({ pool, account, now }));
+  app.use(createLegacyRouter({ pool, account, now, discardImage: imageMiddleware.discardImage }));
 
   app.use((req, res) => sendError(res, 404, "not_found", "Not found"));
 

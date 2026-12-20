@@ -1,6 +1,7 @@
 const { z } = require("zod");
 const { sendError } = require("./errors");
 const { isValidTimezone } = require("./dates");
+const { IMAGE_TYPES, MAX_IMAGE_BYTES } = require("./r2");
 
 // The web app sends "" for empty inputs and numbers from <input type="number">
 // as strings, so number fields accept "" (stored as NULL) and numeric strings.
@@ -16,6 +17,10 @@ const bool = () => z.boolean().nullable().optional();
 const httpsUrl = () =>
   z.string().max(2048).regex(/^(https:\/\/\S+)?$/, "Must be an https URL").nullable().optional();
 const list = (maxItems, maxLength) => z.array(z.string().max(maxLength)).max(maxItems).nullable().optional();
+
+// An R2 object key from POST /v1/me/uploads. Ownership is checked per request
+// in app.js, since it depends on the signed-in user.
+const imageKey = () => z.string().max(200).nullable().optional();
 
 const scale = () => int(0, 10);
 const level = () =>
@@ -47,6 +52,7 @@ const logSchema = z.object({
   gratitude_entry: text(2000),
   psychotic_symptoms: bool(),
   image_url: httpsUrl(),
+  image_key: imageKey(),
 });
 
 // Columns a client may write on a log. Anything else in the body (id, user_id,
@@ -58,6 +64,7 @@ const profileSchema = z.object({
   gender: text(50),
   age: int(0, 120),
   profile_pic_url: httpsUrl(),
+  profile_pic_key: imageKey(),
   location: text(100),
 });
 
@@ -116,6 +123,12 @@ const wellnessItemQuery = z.object({
   label: z.string().min(1).max(200),
 });
 
+const uploadSchema = z.object({
+  purpose: z.enum(["log", "profile"]),
+  content_type: z.enum(Object.keys(IMAGE_TYPES)),
+  size: z.number().int().min(1).max(MAX_IMAGE_BYTES),
+});
+
 const pageQuery = z.object({
   limit: z.preprocess(toNumber, z.number().int().min(1).max(100)).optional().default(20),
   cursor: z.string().max(200).optional(),
@@ -154,6 +167,7 @@ module.exports = {
   wellnessPlanSchema,
   wellnessItemQuery,
   pageQuery,
+  uploadSchema,
   v1ProfileCreateSchema,
   v1ProfilePatchSchema,
   checkinsQuery,
