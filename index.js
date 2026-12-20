@@ -51,8 +51,15 @@ const app = createApp({
     }
   },
   // Old Firebase Storage files (until migrated) and the user's R2 folder.
+  // Firebase is best effort: its bucket is unreachable while the Firebase
+  // project has no active billing account, and that must not block account
+  // deletion. R2 holds the images from now on, so it must succeed.
   deleteUserFiles: async (uid, firebasePaths) => {
-    await deleteFirebaseFiles(uid, firebasePaths);
+    try {
+      await deleteFirebaseFiles(uid, firebasePaths);
+    } catch (err) {
+      console.error("Deleting legacy Firebase files (continuing):", err.message);
+    }
     if (images) await images.deletePrefix(`users/${uid}/`);
   },
   images,
